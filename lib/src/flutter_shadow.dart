@@ -27,7 +27,7 @@ int writeShadowUniformBuffers({
   required Iterable<Shadow> shadows,
   required List<double> params,
   required List<double> colors,
-  int maxShadowLayers = ShadowImage.maxShaderLayers,
+  int maxShadowLayers = ShadowWidget.maxShaderLayers,
 }) {
   final int requiredParamsLength =
       maxShadowLayers * shadowShaderLayerFloatCount;
@@ -82,18 +82,18 @@ int writeShadowUniformBuffers({
   return shadowCount;
 }
 
-/// Loads the package-scoped fragment shader asset used by [ShadowImage].
+/// Loads the package-scoped fragment shader asset used by [ShadowWidget].
 @visibleForTesting
 Future<FragmentProgram> loadShadowFragmentProgram() async {
   return FragmentProgram.fromAsset(_shadowShaderAssetKey);
 }
 
-/// Describes a single shadow layer painted by [ShadowImage].
+/// Describes a single shadow layer painted by [ShadowWidget].
 ///
 /// All distances are expressed in logical pixels in the fitted image space.
 @immutable
 class Shadow {
-  /// Creates a shadow configuration for [ShadowImage].
+  /// Creates a shadow configuration for [ShadowWidget].
   const Shadow({
     this.offset = Offset.zero,
     this.blur = 0,
@@ -129,14 +129,15 @@ class Shadow {
   int get hashCode => Object.hash(offset, blur, spread, color);
 }
 
-/// Paints an [image] with up to [maxShaderLayers] shader-based shadow layers.
+/// Paints an [image] or [child] with up to [maxShaderLayers] shader-based
+/// shadow layers.
 ///
 /// The shadow silhouette is derived from the resolved image alpha channel, so
-/// images with transparent backgrounds produce the most natural results.
-/// Opaque rectangular images will produce rectangular shadows. Each shadow
-/// layer applies spread before blur, then composites in list order with the
-/// first entry painted on top, matching CSS `box-shadow`.
-class ShadowImage extends StatefulWidget {
+/// image-backed content with transparent backgrounds produces the most natural
+/// results. Opaque rectangular images will produce rectangular shadows. Each
+/// shadow layer applies spread before blur, then composites in list order with
+/// the first entry painted on top, matching CSS `box-shadow`.
+class ShadowWidget extends StatefulWidget {
   /// The maximum number of shadow layers rendered in a single shader pass.
   static const int maxShaderLayers = 8;
 
@@ -144,9 +145,9 @@ class ShadowImage extends StatefulWidget {
   ///
   /// When [shadowPadding] is omitted, the widget estimates extra paint space
   /// from [shadows] and [blurExtentFactor] to reduce clipping.
-  const ShadowImage(
-    this.image, {
+  const ShadowWidget.image({
     super.key,
+    required this.image,
     this.width,
     this.height,
     this.fit = BoxFit.contain,
@@ -155,10 +156,32 @@ class ShadowImage extends StatefulWidget {
     this.shadowOnly = false,
     this.shadowPadding,
     this.blurExtentFactor = 2.5,
-  });
+  }) : child = null;
+
+  /// Creates a widget that renders an arbitrary [child] with shader-based
+  /// shadows derived from the child's alpha mask.
+  ///
+  /// The live child stays in the widget tree, while the package captures it
+  /// through a [RepaintBoundary] and uses that texture for the shadow pass.
+  const ShadowWidget.child({
+    super.key,
+    required this.child,
+    this.width,
+    this.height,
+    this.shadows = const <Shadow>[],
+    this.shadowPadding,
+    this.blurExtentFactor = 2.5,
+  }) : image = null,
+       fit = BoxFit.fill,
+       alignment = Alignment.center,
+       shadowOnly = false;
 
   /// The image whose alpha mask defines the visible content and shadow shape.
-  final ImageProvider image;
+  final ImageProvider? image;
+
+  /// The child whose painted output defines the visible content and shadow
+  /// shape.
+  final Widget? child;
 
   /// The target width of the widget before shadow overflow is applied.
   final double? width;
@@ -195,16 +218,23 @@ class ShadowImage extends StatefulWidget {
   final double blurExtentFactor;
 
   @override
-  State<ShadowImage> createState() => _ShadowImageState();
+  State<ShadowWidget> createState() => _ShadowWidgetState();
 }
 
-class _ShadowImageState extends State<ShadowImage> {
+class _ShadowWidgetState extends State<ShadowWidget> {
+  final GlobalKey _captureBoundaryKey = GlobalKey();
+
   _ShadowShaderBindings? _shaderBindings;
 
   ImageStream? _imageStream;
   ImageInfo? _imageInfo;
   ImageStreamListener? _imageStreamListener;
   Object? _imageError;
+  ui.Image? _capturedChildImage;
+  Size? _capturedChildSize;
+  bool _captureScheduled = false;
+  bool _captureInProgress = false;
+  bool _captureNeedsRestart = false;
   bool _didResolveImage = false;
 
   @override
@@ -216,28 +246,68 @@ class _ShadowImageState extends State<ShadowImage> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    if (!_didResolveImage) {
+    if (widget.image != null && !_didResolveImage) {
       _didResolveImage = true;
       _resolveImage();
     }
   }
 
   @override
-  void didUpdateWidget(covariant ShadowImage oldWidget) {
+  void didUpdateWidget(covariant ShadowWidget oldWidget) {
     super.didUpdateWidget(oldWidget);
 
-    if (oldWidget.image != widget.image ||
+    if (widget.image != null) {
+      if (oldWidget.child != null) {
+        _disposeCapturedChildImage();
+        _didResolveImage = false;
+      }
+
+      if (!_didResolveImage ||
+          oldWidget.image != widget.image ||
+          oldWidget.width != widget.width ||
+          oldWidget.height != widget.height) {
+        _didResolveImage = true;
+        _resolveImage();
+      }
+
+      return;
+    }
+
+    if (oldWidget.image != null) {
+      _stopListeningToImageStream();
+      _disposeImageInfo();
+      _imageError = null;
+      _didResolveImage = false;
+    }
+
+    if (oldWidget.child != widget.child ||
         oldWidget.width != widget.width ||
         oldWidget.height != widget.height) {
-      _resolveImage();
+      _disposeCapturedChildImage();
+    }
+
+    if (widget.child != null) {
+      _scheduleChildCapture();
     }
   }
 
   @override
   void dispose() {
     _stopListeningToImageStream();
-    _imageInfo?.dispose();
+    _disposeImageInfo();
+    _disposeCapturedChildImage();
     super.dispose();
+  }
+
+  void _disposeImageInfo() {
+    _imageInfo?.dispose();
+    _imageInfo = null;
+  }
+
+  void _disposeCapturedChildImage() {
+    _capturedChildImage?.dispose();
+    _capturedChildImage = null;
+    _capturedChildSize = null;
   }
 
   Future<void> _loadShader() async {
@@ -252,7 +322,12 @@ class _ShadowImageState extends State<ShadowImage> {
   }
 
   void _resolveImage() {
-    final ImageStream newStream = widget.image.resolve(
+    final ImageProvider? imageProvider = widget.image;
+    if (imageProvider == null) {
+      return;
+    }
+
+    final ImageStream newStream = imageProvider.resolve(
       createLocalImageConfiguration(
         context,
         size: widget.width != null && widget.height != null
@@ -300,16 +375,90 @@ class _ShadowImageState extends State<ShadowImage> {
 
   void _handleImageError(Object error, StackTrace? stackTrace) {
     _imageError = error;
-    _imageInfo?.dispose();
-    _imageInfo = null;
+    _disposeImageInfo();
 
     if (mounted) {
       setState(() {});
     }
   }
 
-  @override
-  Widget build(BuildContext context) {
+  void _scheduleChildCapture() {
+    if (!mounted || widget.child == null) {
+      return;
+    }
+    if (_captureInProgress) {
+      _captureNeedsRestart = true;
+      return;
+    }
+    if (_captureScheduled) {
+      return;
+    }
+
+    _captureScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((Duration timeStamp) {
+      _captureScheduled = false;
+      if (!mounted || widget.child == null) {
+        return;
+      }
+      _captureChild();
+    });
+  }
+
+  Future<void> _captureChild() async {
+    if (_captureInProgress) {
+      _captureNeedsRestart = true;
+      return;
+    }
+
+    final BuildContext? captureContext = _captureBoundaryKey.currentContext;
+    if (captureContext == null) {
+      _scheduleChildCapture();
+      return;
+    }
+
+    final RenderObject? renderObject = captureContext.findRenderObject();
+    if (renderObject is! RenderRepaintBoundary || !renderObject.hasSize) {
+      _scheduleChildCapture();
+      return;
+    }
+
+    final Size logicalSize = renderObject.size;
+    if (logicalSize.isEmpty) {
+      _disposeCapturedChildImage();
+      if (mounted) {
+        setState(() {});
+      }
+      return;
+    }
+
+    _captureInProgress = true;
+    _captureNeedsRestart = false;
+
+    try {
+      final ui.Image image = await renderObject.toImage(pixelRatio: 1.0);
+      if (!mounted || widget.child == null) {
+        image.dispose();
+        return;
+      }
+
+      final ui.Image? oldImage = _capturedChildImage;
+      setState(() {
+        _capturedChildImage = image;
+        _capturedChildSize = logicalSize;
+      });
+      oldImage?.dispose();
+    } catch (_) {
+      _captureNeedsRestart = true;
+    } finally {
+      _captureInProgress = false;
+      if (_captureNeedsRestart) {
+        _captureNeedsRestart = false;
+        _scheduleChildCapture();
+      }
+    }
+  }
+
+  Widget _buildImageMode(BuildContext context) {
     final _ShadowShaderBindings? shaderBindings = _shaderBindings;
     final ImageInfo? imageInfo = _imageInfo;
 
@@ -344,65 +493,80 @@ class _ShadowImageState extends State<ShadowImage> {
           Offset.zero & boxSize,
         );
 
-        final List<Shadow> effectiveShadows = _resolveEffectiveShadows(
-          widget.shadows,
-        );
-        final EdgeInsets rawPadding =
-            widget.shadowPadding ??
-            _resolveShadowPadding(
-              effectiveShadows,
-              blurExtentFactor: widget.blurExtentFactor,
-            );
-
-        // Use symmetric padding so the image content stays visually anchored
-        // even when shadows extend further on one side.
-        final double padX = math.max(rawPadding.left, rawPadding.right);
-        final double padY = math.max(rawPadding.top, rawPadding.bottom);
-
-        final Size paintSize = Size(
-          drawSize.width + padX * 2,
-          drawSize.height + padY * 2,
-        );
-
-        final Offset contentOffset = Offset(padX, padY);
-        final Offset childTopLeft = contentRect.topLeft - contentOffset;
-
-        final Alignment overflowAlignment = _alignmentForChildOffset(
-          parentSize: boxSize,
-          childSize: paintSize,
-          childTopLeft: childTopLeft,
-        );
-
-        return SizedBox(
-          width: boxSize.width,
-          height: boxSize.height,
-          child: OverflowBox(
-            alignment: overflowAlignment,
-            minWidth: paintSize.width,
-            maxWidth: paintSize.width,
-            minHeight: paintSize.height,
-            maxHeight: paintSize.height,
-            fit: OverflowBoxFit.deferToChild,
-            child: SizedBox(
-              width: paintSize.width,
-              height: paintSize.height,
-              child: CustomPaint(
-                size: paintSize,
-                painter: _ShadowImagePainter(
-                  image: image,
-                  shaderBindings: shaderBindings,
-                  paintSize: paintSize,
-                  contentSize: drawSize,
-                  contentOffset: contentOffset,
-                  shadows: effectiveShadows,
-                  shadowOnly: widget.shadowOnly,
-                ),
-              ),
-            ),
-          ),
+        return _ShadowSurface(
+          image: image,
+          shaderBindings: shaderBindings,
+          boxSize: boxSize,
+          contentSize: drawSize,
+          contentRect: contentRect,
+          shadows: widget.shadows,
+          shadowOnly: widget.shadowOnly,
+          shadowPadding: widget.shadowPadding,
+          blurExtentFactor: widget.blurExtentFactor,
         );
       },
     );
+  }
+
+  Widget _buildChildMode() {
+    final Widget content = widget.child!;
+    final Widget constrainedChild =
+        widget.width != null || widget.height != null
+        ? SizedBox(width: widget.width, height: widget.height, child: content)
+        : content;
+
+    final Widget captureChild = RepaintBoundary(
+      key: _captureBoundaryKey,
+      child: _ShadowCaptureNotifier(
+        onPainted: _scheduleChildCapture,
+        child: constrainedChild,
+      ),
+    );
+
+    final _ShadowShaderBindings? shaderBindings = _shaderBindings;
+    final ui.Image? capturedChildImage = _capturedChildImage;
+    final Size? capturedChildSize = _capturedChildSize;
+    final List<Shadow> effectiveShadows = _resolveEffectiveShadows(
+      widget.shadows,
+    );
+
+    if (shaderBindings == null ||
+        capturedChildImage == null ||
+        capturedChildSize == null ||
+        effectiveShadows.isEmpty) {
+      return captureChild;
+    }
+
+    return Stack(
+      clipBehavior: Clip.none,
+      children: <Widget>[
+        Positioned.fill(
+          child: IgnorePointer(
+            child: _ShadowSurface(
+              image: capturedChildImage,
+              shaderBindings: shaderBindings,
+              boxSize: capturedChildSize,
+              contentSize: capturedChildSize,
+              contentRect: Offset.zero & capturedChildSize,
+              shadows: effectiveShadows,
+              shadowOnly: true,
+              shadowPadding: widget.shadowPadding,
+              blurExtentFactor: widget.blurExtentFactor,
+            ),
+          ),
+        ),
+        captureChild,
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.child != null) {
+      return _buildChildMode();
+    }
+
+    return _buildImageMode(context);
   }
 }
 
@@ -475,7 +639,7 @@ EdgeInsets _resolveShadowPadding(
 }
 
 List<Shadow> _resolveEffectiveShadows(List<Shadow> shadows) {
-  final int count = math.min(shadows.length, ShadowImage.maxShaderLayers);
+  final int count = math.min(shadows.length, ShadowWidget.maxShaderLayers);
   if (count == 0) {
     return const <Shadow>[];
   }
@@ -485,14 +649,128 @@ List<Shadow> _resolveEffectiveShadows(List<Shadow> shadows) {
 
 double _finiteOrZero(double value) => value.isFinite ? value : 0;
 
+class _ShadowSurface extends StatelessWidget {
+  const _ShadowSurface({
+    required this.image,
+    required this.shaderBindings,
+    required this.boxSize,
+    required this.contentSize,
+    required this.contentRect,
+    required this.shadows,
+    required this.shadowOnly,
+    required this.shadowPadding,
+    required this.blurExtentFactor,
+  });
+
+  final ui.Image image;
+  final _ShadowShaderBindings shaderBindings;
+  final Size boxSize;
+  final Size contentSize;
+  final Rect contentRect;
+  final List<Shadow> shadows;
+  final bool shadowOnly;
+  final EdgeInsets? shadowPadding;
+  final double blurExtentFactor;
+
+  @override
+  Widget build(BuildContext context) {
+    final List<Shadow> effectiveShadows = _resolveEffectiveShadows(shadows);
+    final EdgeInsets rawPadding =
+        shadowPadding ??
+        _resolveShadowPadding(
+          effectiveShadows,
+          blurExtentFactor: blurExtentFactor,
+        );
+
+    // Use symmetric padding so the content stays visually anchored even when
+    // shadows extend further on one side.
+    final double padX = math.max(rawPadding.left, rawPadding.right);
+    final double padY = math.max(rawPadding.top, rawPadding.bottom);
+
+    final Size paintSize = Size(
+      contentSize.width + padX * 2,
+      contentSize.height + padY * 2,
+    );
+
+    final Offset contentOffset = Offset(padX, padY);
+    final Offset childTopLeft = contentRect.topLeft - contentOffset;
+
+    final Alignment overflowAlignment = _alignmentForChildOffset(
+      parentSize: boxSize,
+      childSize: paintSize,
+      childTopLeft: childTopLeft,
+    );
+
+    return SizedBox(
+      width: boxSize.width,
+      height: boxSize.height,
+      child: OverflowBox(
+        alignment: overflowAlignment,
+        minWidth: paintSize.width,
+        maxWidth: paintSize.width,
+        minHeight: paintSize.height,
+        maxHeight: paintSize.height,
+        fit: OverflowBoxFit.deferToChild,
+        child: SizedBox(
+          width: paintSize.width,
+          height: paintSize.height,
+          child: CustomPaint(
+            size: paintSize,
+            painter: _ShadowWidgetPainter(
+              image: image,
+              shaderBindings: shaderBindings,
+              paintSize: paintSize,
+              contentSize: contentSize,
+              contentOffset: contentOffset,
+              shadows: effectiveShadows,
+              shadowOnly: shadowOnly,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ShadowCaptureNotifier extends SingleChildRenderObjectWidget {
+  const _ShadowCaptureNotifier({required this.onPainted, super.child});
+
+  final VoidCallback onPainted;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return _RenderShadowCaptureNotifier(onPainted);
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderShadowCaptureNotifier renderObject,
+  ) {
+    renderObject.onPainted = onPainted;
+  }
+}
+
+class _RenderShadowCaptureNotifier extends RenderProxyBox {
+  _RenderShadowCaptureNotifier(this.onPainted);
+
+  VoidCallback onPainted;
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    super.paint(context, offset);
+    onPainted();
+  }
+}
+
 class _ShadowShaderBindings {
   _ShadowShaderBindings(this.shader)
     : _paramsBuffer = List<double>.filled(
-        ShadowImage.maxShaderLayers * shadowShaderLayerFloatCount,
+        ShadowWidget.maxShaderLayers * shadowShaderLayerFloatCount,
         0,
       ),
       _colorsBuffer = List<double>.filled(
-        ShadowImage.maxShaderLayers * shadowShaderColorFloatCount,
+        ShadowWidget.maxShaderLayers * shadowShaderColorFloatCount,
         0,
       );
 
@@ -507,10 +785,10 @@ class _ShadowShaderBindings {
   static const int _shadowParamsStart = 7;
   static const int _shadowColorsStart =
       _shadowParamsStart +
-      (ShadowImage.maxShaderLayers * shadowShaderLayerFloatCount);
+      (ShadowWidget.maxShaderLayers * shadowShaderLayerFloatCount);
   static const int _shadowOnlyIndex =
       _shadowColorsStart +
-      (ShadowImage.maxShaderLayers * shadowShaderColorFloatCount);
+      (ShadowWidget.maxShaderLayers * shadowShaderColorFloatCount);
 
   void apply({
     required Size paintSize,
@@ -548,8 +826,8 @@ class _ShadowShaderBindings {
   }
 }
 
-class _ShadowImagePainter extends CustomPainter {
-  const _ShadowImagePainter({
+class _ShadowWidgetPainter extends CustomPainter {
+  const _ShadowWidgetPainter({
     required this.image,
     required this.shaderBindings,
     required this.paintSize,
@@ -585,7 +863,7 @@ class _ShadowImagePainter extends CustomPainter {
   }
 
   @override
-  bool shouldRepaint(covariant _ShadowImagePainter oldDelegate) {
+  bool shouldRepaint(covariant _ShadowWidgetPainter oldDelegate) {
     return oldDelegate.image != image ||
         oldDelegate.shaderBindings.shader != shaderBindings.shader ||
         oldDelegate.paintSize != paintSize ||

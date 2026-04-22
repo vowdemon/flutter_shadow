@@ -1,5 +1,6 @@
 import 'dart:ui' as ui;
 
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_shadow/flutter_shadow.dart' as fs;
 import 'package:flutter_shadow/src/flutter_shadow.dart' as src;
@@ -9,7 +10,7 @@ void main() {
 
   test('writeShadowUniformBuffers clamps to the supported shader limit', () {
     final List<fs.Shadow> shadows = List<fs.Shadow>.generate(
-      src.ShadowImage.maxShaderLayers + 2,
+      src.ShadowWidget.maxShaderLayers + 2,
       (int index) => fs.Shadow(
         offset: ui.Offset(index.toDouble(), -index.toDouble()),
         blur: index + 0.5,
@@ -24,11 +25,11 @@ void main() {
     );
 
     final List<double> params = List<double>.filled(
-      src.ShadowImage.maxShaderLayers * src.shadowShaderLayerFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderLayerFloatCount,
       -1,
     );
     final List<double> colors = List<double>.filled(
-      src.ShadowImage.maxShaderLayers * src.shadowShaderColorFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderColorFloatCount,
       -1,
     );
     final int shadowCount = src.writeShadowUniformBuffers(
@@ -37,14 +38,14 @@ void main() {
       colors: colors,
     );
 
-    expect(shadowCount, src.ShadowImage.maxShaderLayers);
+    expect(shadowCount, src.ShadowWidget.maxShaderLayers);
     expect(
       params.length,
-      src.ShadowImage.maxShaderLayers * src.shadowShaderLayerFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderLayerFloatCount,
     );
     expect(
       colors.length,
-      src.ShadowImage.maxShaderLayers * src.shadowShaderColorFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderColorFloatCount,
     );
 
     expect(params[0], 0);
@@ -53,9 +54,10 @@ void main() {
     expect(params[3], 1.5);
 
     final int lastLayerStart =
-        (src.ShadowImage.maxShaderLayers - 1) * src.shadowShaderLayerFloatCount;
+        (src.ShadowWidget.maxShaderLayers - 1) *
+        src.shadowShaderLayerFloatCount;
     final fs.Shadow lastSupportedShadow =
-        shadows[src.ShadowImage.maxShaderLayers - 1];
+        shadows[src.ShadowWidget.maxShaderLayers - 1];
     expect(params[lastLayerStart + 0], lastSupportedShadow.offset.dx);
     expect(params[lastLayerStart + 1], lastSupportedShadow.offset.dy);
     expect(params[lastLayerStart + 2], lastSupportedShadow.blur);
@@ -71,11 +73,11 @@ void main() {
     );
 
     final List<double> params = List<double>.filled(
-      src.ShadowImage.maxShaderLayers * src.shadowShaderLayerFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderLayerFloatCount,
       -1,
     );
     final List<double> colors = List<double>.filled(
-      src.ShadowImage.maxShaderLayers * src.shadowShaderColorFloatCount,
+      src.ShadowWidget.maxShaderLayers * src.shadowShaderColorFloatCount,
       -1,
     );
     final int shadowCount = src.writeShadowUniformBuffers(
@@ -108,4 +110,48 @@ void main() {
 
     expect(program, isNotNull);
   });
+
+  test('ShadowWidget.image accepts a named image parameter', () {
+    const fs.ShadowWidget widget = fs.ShadowWidget.image(
+      image: AssetImage('assets/shoe.png'),
+    );
+
+    expect(widget.image, isA<AssetImage>());
+  });
+
+  testWidgets(
+    'ShadowWidget.child can render shadows for an arbitrary child widget',
+    (WidgetTester tester) async {
+      await tester.pumpWidget(
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Center(
+            child: fs.ShadowWidget.child(
+              shadows: const <fs.Shadow>[
+                fs.Shadow(
+                  offset: ui.Offset(0, 6),
+                  blur: 12,
+                  spread: 4,
+                  color: ui.Color(0x33000000),
+                ),
+              ],
+              child: const SizedBox(
+                width: 48,
+                height: 24,
+                child: ColoredBox(color: ui.Color(0xFF00AAFF)),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.pump();
+      await tester.pump();
+
+      expect(find.byType(fs.ShadowWidget), findsOneWidget);
+      expect(find.byType(ColoredBox), findsOneWidget);
+      expect(tester.getSize(find.byType(fs.ShadowWidget)), const Size(48, 24));
+      expect(find.byType(CustomPaint), findsOneWidget);
+    },
+  );
 }
